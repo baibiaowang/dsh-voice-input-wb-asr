@@ -30,7 +30,7 @@ It also turns recordings into documents: `wb_transcribe` takes audio or video pa
 | Preview | one phrase at a time, cut at pauses | text in the composer while you speak |
 | Final | the whole take, one session | the text you keep |
 
-The preview is a side channel: a phrase that fails to recognize is dropped silently and the final pass still has it. Previews are published in phrase order even when they finish out of order, and when the preview cannot keep up (slow network, several phrases queued) the extra phrases are skipped rather than buffered, so memory stays flat during a long dictation. The final text is written once; the preview write is abandoned if you typed into the composer meanwhile, and the final text is inserted instead.
+The preview is a side channel: a phrase that fails to recognize is dropped silently and the final pass still has it. Previews are published in phrase order even when they finish out of order, and when the preview cannot keep up (slow network, several phrases queued) the extra phrases are skipped rather than buffered, so memory stays flat during a long dictation. The final text is written once. If you type into the composer during a take, the preview is taken back out — only the words this plugin put there, never yours — and the final text is inserted at the caret instead, so the same sentence cannot land twice.
 
 ## Requirements
 

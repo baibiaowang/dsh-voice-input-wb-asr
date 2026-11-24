@@ -22,7 +22,7 @@ window.__ModuleLoader__.load({
     var ROUTE = '/plugins/dsh-voice-input-wb-asr/stream';
     var CONFIG_ROUTE = '/plugins/dsh-voice-input-wb-asr/config';
     var TRACE_ROUTE = '/plugins/dsh-voice-input-wb-asr/trace';
-    var VERSION = '0.9.5';
+    var VERSION = '0.10.1';
     var SLOT = 'conversation.input.right';
     var TARGET_RATE = 16000;
     // Below this the user tapped instead of speaking; nothing is uploaded.
@@ -311,12 +311,48 @@ window.__ModuleLoader__.load({
       }
     }
 
-    /** The draft as plain lines; null when the composer cannot be read. */
-    function composerDraft() {
+    /** One block's text, with the spacing a paragraph never keeps. */
+    function blockText(node) {
+      var text = typeof node.innerText === 'string' ? node.innerText : String(node.textContent || '');
+      return text.replace(/\u00a0/g, ' ').replace(/\r\n?/g, '\n').replace(/\n+$/, '');
+    }
+
+    /**
+     * The draft in the shape it is written in: one newline per paragraph.
+     *
+     * The page and `setDraft` spell a draft differently. `setDraft` splits the
+     * written string on one newline per paragraph, so an empty paragraph is two
+     * adjacent newlines; the rendered blocks, read back through `innerText`,
+     * separate every pair with a blank line, so that same empty paragraph comes
+     * back as four. Counting newlines therefore cannot tell an intentional
+     * blank line from a separator — and reconstructing the draft from that text
+     * multiplies the blank lines on every take.
+     *
+     * Reading the block elements instead gives the paragraphs directly, so this
+     * returns exactly what a write of the same draft would split into. Layouts
+     * that are not one block per paragraph are not guessed at: those fall back
+     * to the flattened text, which is still stable enough to compare.
+     */
+    function composerText() {
       var editor = composerEditor();
       if (editor === null) return null;
+      var blocks = editor.children;
+      if (blocks !== null && blocks !== undefined && blocks.length > 0) {
+        var lines = [];
+        for (var index = 0; index < blocks.length; index += 1) {
+          var node = blocks[index];
+          var tag = node === null || node === undefined ? '' : String(node.tagName || '').toLowerCase();
+          // Only a paragraph-per-block layout can be read this way; anything
+          // else (a single contenteditable holding <br>s, an inline editor)
+          // falls through to the flattened text below.
+          if (tag !== 'p' && tag !== 'div') { lines = null; break; }
+          lines.push(blockText(node));
+        }
+        if (lines !== null) return lines.join('\n');
+      }
       var raw = typeof editor.innerText === 'string' ? editor.innerText : String(editor.textContent || '');
-      return raw.replace(/\u00a0/g, ' ').replace(/\n+$/, '');
+      return raw.replace(/\u00a0/g, ' ').replace(/\r\n?/g, '\n')
+        .replace(/\n{2,}/g, '\n').replace(/\n+$/, '');
     }
 
     /**
@@ -332,15 +368,73 @@ window.__ModuleLoader__.load({
     function draftWriter(actions) {
       if (actions === null || actions === undefined) return null;
       if (typeof actions.setDraft !== 'function') return null;
-      var base = composerDraft();
+      // What was there before the take, spelled the way it has to be written
+      // back (one newline per paragraph, blank lines kept). Comparisons use the
+      // folded form below, because the page spells those paragraphs with a
+      // blank line and the two spellings would never match.
+      var base = composerText();
       if (base === null) return null;
       var separator = base !== '' && !/[\s]$/.test(base) ? '\n' : '';
-      var current = base;
+      var current = composerText();
+      /** The preview written last: what has to come back out of the draft. */
+      var preview = '';
+      /** Set once the preview write stops owning the composer. */
       var broken = false;
+      /**
+       * One whole-draft write. The draft is read back afterwards instead of
+       * being assumed: the Host decides how a written line is laid out, so the
+       * only reliable record of what is on screen is what the page returns.
+       */
+      function write(whole) {
+        try {
+          actions.setDraft(whole);
+        } catch (cause) {
+          broken = true;
+          report('write-fail', { message: messageOf(cause) });
+          return false;
+        }
+        var after = composerText();
+        current = after === null ? composerDraftOf(whole) : after;
+        return true;
+      }
+      /**
+       * A written string in the same shape {@link composerText} reports: one
+       * newline per paragraph, an empty paragraph left empty. No collapsing —
+       * a blank line is a paragraph, not a rendering artefact.
+       */
+      function composerDraftOf(text) {
+        return String(text).replace(/\u00a0/g, ' ').replace(/\r\n?/g, '\n').replace(/\n+$/, '');
+      }
       return {
         source: 'page',
         /** True while this writer still owns the draft it is rewriting. */
         live: function live() { return !broken; },
+        /**
+         * Take the preview back out without disturbing what was there before.
+         *
+         * Called when the take is dropped, and before the settled text is
+         * inserted by other means: leaving the preview behind is what makes the
+         * same sentence appear twice.
+         */
+        discard: function discard() {
+          if (preview === '' && current === composerDraftOf(base)) return true;
+          if (!broken) {
+            preview = '';
+            return write(base);
+          }
+          // The user typed over the preview, so the draft is no longer ours to
+          // rewrite wholesale — but the preview is still in it, and leaving it
+          // there is what makes the settled text land twice. Take out exactly
+          // the words this writer put in, and keep everything typed around
+          // them; if they are no longer intact, leave the draft alone.
+          var live = composerText();
+          if (live === null || preview === '') return false;
+          var at = live.indexOf(preview);
+          if (at < 0) return false;
+          var stripped = live.slice(0, at) + live.slice(at + preview.length);
+          preview = '';
+          return write(stripped);
+        },
         /**
          * Replace the line under dictation; an empty string takes it back out.
          * Returns false once the draft is no longer ours to rewrite.
@@ -348,24 +442,19 @@ window.__ModuleLoader__.load({
         text: function text(next) {
           if (broken) return false;
           var whole = next === '' ? base : base + separator + next;
-          if (whole === current) return true;
+          var folded = composerDraftOf(whole);
+          if (folded === current) return true;
           // Anything typed since the last write belongs to the user: stop
           // rewriting, and let the settled text be inserted at the caret.
-          var live = composerDraft();
+          var live = composerText();
           if (live !== null && live !== current) {
             broken = true;
             report('write-abandoned', {});
             return false;
           }
-          try {
-            actions.setDraft(whole);
-          } catch (cause) {
-            broken = true;
-            report('write-fail', { message: messageOf(cause) });
-            return false;
-          }
-          current = whole;
-          return true;
+          var written = write(whole);
+          if (written) preview = next === '' ? '' : next;
+          return written;
         },
       };
     }
@@ -838,6 +927,9 @@ window.__ModuleLoader__.load({
           report('final', { chars: text === null ? 0 : text.length });
           return;
         }
+        // The writer lost the draft (the user typed over the preview): take the
+        // preview back out before inserting, or the same words land twice.
+        if (session.writer !== null) session.writer.discard();
         if (text === null) return; // accidental tap
         // No composer to rewrite (or the user typed over it): insert at the caret.
         insert(text);
@@ -935,7 +1027,9 @@ window.__ModuleLoader__.load({
         if (session === null) return;
         session.cancelled = true;
         session.abort();
-        if (session.writer !== null) session.writer.text('');
+        if (session.writer !== null) {
+          if (session.writer.text('') === false) session.writer.discard();
+        }
         moveTo('idle');
       }
 

@@ -494,4 +494,130 @@ if (posts.length === 0 || askedForEvents.length !== posts.length) {
   process.exit(1);
 }
 
+/* --- case 11: the Host renders paragraphs, so a draft round trip is stable -- */
+// Regression: the composer's `innerText` separates two Lexical paragraphs with
+// a blank line, while `setDraft` splits the written text on one newline. The
+// writer used to compare the written text against that read-back draft, decide
+// the user had typed, abandon its preview — and the settled text was then
+// inserted on top of it. The same words appeared twice.
+const lexicalDrafts = [];
+function lexicalComposer(start) {
+  const paragraphs = [start ?? ""];
+  const el = {
+    offsetParent: {},
+    querySelector: () => null,
+    // The Host renders one paragraph element per draft line, and that is what
+    // the client reads: `children` with a tag and the block's own text.
+    get children() {
+      return paragraphs.map((line) => ({ tagName: "P", innerText: line, textContent: line }));
+    },
+    get innerText() { return paragraphs.join("\n\n"); },
+  };
+  return {
+    paragraphs,
+    el,
+    setDraft(text) { lexicalDrafts.push(text); paragraphs.length = 0; paragraphs.push(...String(text).split("\n")); },
+  };
+}
+async function lexicalTake(startDraft, typedDuring) {
+  const composer = lexicalComposer(startDraft);
+  inserted.length = 0;
+  lexicalDrafts.length = 0;
+  documentStub.pageEditor = composer.el;
+  documentStub.activeElement = editor;
+  const actions = {
+    captureInsertion: () => ({ span: "fake" }),
+    insertText: (text) => { inserted.push({ text }); composer.paragraphs[composer.paragraphs.length - 1] += text; return true; },
+    setDraft: (text) => composer.setDraft(text),
+  };
+  deferredStream = Promise.resolve(sseResponse([
+    { text: "第一句话" },
+    { text: "第一句话。", final: true },
+  ]));
+  tree = runtime.render(HoldToTalk, { inputActions: actions });
+  dispatch("keydown", { key: "Alt", repeat: false, isComposing: false, preventDefault() {} });
+  await arm();
+  say();
+  say();
+  if (typedDuring !== undefined) {
+    composer.paragraphs[composer.paragraphs.length - 1] += typedDuring;
+  }
+  await speak();
+  dispatch("keyup", { key: "Alt" });
+  await settle();
+  await settle();
+  await settle();
+  documentStub.pageEditor = null;
+  return composer.el.innerText;
+}
+
+const lexicalCases = [
+  { name: "empty composer", draft: "", typed: undefined },
+  { name: "draft already present", draft: "旧草稿", typed: undefined },
+  { name: "user types during the take", draft: "", typed: "手打的字" },
+];
+let lexicalFailed = 0;
+for (const testCase of lexicalCases) {
+  const shown = await lexicalTake(testCase.draft, testCase.typed);
+  const copies = (shown.match(/第一句话/g) ?? []).length;
+  if (copies === 1) {
+    console.log("case11 " + testCase.name + " -> ok, composer =", JSON.stringify(shown));
+  } else {
+    lexicalFailed += 1;
+    console.log("case11 " + testCase.name + " -> FAIL, " + copies + " copies in", JSON.stringify(shown));
+  }
+}
+if (lexicalFailed > 0) {
+  console.log("FAIL: the settled text was written more than once");
+  process.exit(1);
+}
+
+/* --- case 12: a blank line the user typed is a paragraph they meant to keep -- */
+// The comparison folds blank lines away, because the page spells paragraphs
+// with one; the write must not: a deliberate empty line is part of the draft.
+{
+  const composer = lexicalComposer("");
+  composer.paragraphs.length = 0;
+  composer.paragraphs.push("第一段", "", "第二段");
+  inserted.length = 0;
+  documentStub.pageEditor = composer.el;
+  documentStub.activeElement = editor;
+  const actions = {
+    captureInsertion: () => ({ span: "fake" }),
+    insertText: (text) => { inserted.push({ text }); return true; },
+    setDraft: (text) => composer.setDraft(text),
+  };
+  deferredStream = Promise.resolve(sseResponse([
+    { text: "第三段" },
+    { text: "第三段。", final: true },
+  ]));
+  tree = runtime.render(HoldToTalk, { inputActions: actions });
+  dispatch("keydown", { key: "Alt", repeat: false, isComposing: false, preventDefault() {} });
+  await arm();
+  say();
+  say();
+  await speak();
+  dispatch("keyup", { key: "Alt" });
+  await settle();
+  await settle();
+  await settle();
+  documentStub.pageEditor = null;
+  const shown = composer.paragraphs;
+  const keptBlank = shown.indexOf("") !== -1;
+  console.log("case12 blank line kept ->", keptBlank, "| paragraphs =", JSON.stringify(shown));
+  if (!keptBlank || shown[shown.length - 1] !== "第三段。") {
+    console.log("FAIL: a blank line in the draft was not preserved");
+    process.exit(1);
+  }
+}
+
+/* The trace carries the version, so the two must not drift apart. */
+const manifest = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8"));
+const reported = /var VERSION = '([^']+)'/.exec(source);
+console.log("version: package", manifest.version, "| client", reported ? reported[1] : "absent");
+if (reported === null || reported[1] !== manifest.version) {
+  console.log("FAIL: client VERSION does not match package.json");
+  process.exit(1);
+}
+
 console.log("done");
